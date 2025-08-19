@@ -1,0 +1,17 @@
+<?php
+// /includes/db.php
+
+function getDBConnection() {
+    $host = "localhost";
+    $user = "root";
+    $pass = "";
+    $db = "capstone";
+
+    $conn = new mysqli($host, $user, $pass, $db);
+
+    if ($conn->connect_error) {
+        die("Connection failed: " . $conn->connect_error);
+    }
+
+    return $conn;
+}

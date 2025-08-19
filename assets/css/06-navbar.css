@@ -1,0 +1,69 @@
+/*===============================
+  BOOTSTRAP NAVBAR
+================================*/
+.navbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 1rem;
+  background-color: #f8f9fa;
+}
+.navbar-brand {
+  font-size: 1.25rem;
+  text-decoration: none;
+}
+.navbar-nav {
+  display: flex;
+  flex-direction: row;
+  padding-left: 0;
+  margin-bottom: 0;
+  list-style: none;
+}
+.nav-item {
+  margin-right: 1rem;
+}
+.nav-link {
+  color: #000;
+  text-decoration: none;
+}
+
+/*===============================
+  Custom Dropdown Styling
+===============================*/
+.dropdown {
+  position: relative;
+}
+
+.dropdown-toggle::after {
+  content: " ▼";
+  font-size: 0.7rem;
+}
+
+.dropdown-menu {
+  display: none;
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 1000;
+  min-width: 10rem;
+  background-color: #fff;
+  border: 1px solid #ccc;
+  padding: 0.5rem 0;
+  border-radius: 0.25rem;
+}
+
+.dropdown-menu.show {
+  display: block;
+}
+
+.dropdown-item {
+  padding: 0.5rem 1rem;
+  color: #000;
+  text-decoration: none;
+  display: block;
+}
+
+.dropdown-item:hover {
+  background-color: #f1f1f1;
+}
