@@ -51,7 +51,16 @@ function requireAdmin() {
 function requireAdviser() {
     requireLogin();
     if (!isAdviser()) {
-        error_log("Unauthorized admin access attempt by user ID: " . ($_SESSION['user_id'] ?? 'unknown'));
+        error_log("Unauthorized adviser access attempt by user ID: " . ($_SESSION['user_id'] ?? 'unknown'));
+        header("Location: /capstoneProject/errors/unauthorized.php");
+        exit();
+    }
+}
+
+
+function requireSupervisor() {
+    requireLogin();
+    if (!isSupervisor()) {
         header("Location: /capstoneProject/errors/unauthorized.php");
         exit();
     }
@@ -60,14 +69,7 @@ function requireAdviser() {
 function requireStudent() {
     requireLogin();
     if (!isStudent()) {
-        header("Location: /capstoneProject/errors/unauthorized.php");
-        exit();
-    }
-}
-
-function requireSupervisor() {
-    requireLogin();
-    if (!isSupervisor()) {
+        error_log("Unauthorized student access attempt by user ID: " . ($_SESSION['user_id'] ?? 'unknown'));
         header("Location: /capstoneProject/errors/unauthorized.php");
         exit();
     }

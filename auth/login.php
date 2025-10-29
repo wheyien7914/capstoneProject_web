@@ -11,7 +11,7 @@ if (isset($_SESSION['user_id'])) {
 require_once '../includes/db.php';
 require_once '../includes/auth_functions.php';
 $conn = getDBConnection();
-
+ 
 $error = '';
 
 // Handle form submission
@@ -56,12 +56,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
                     $update_stmt->bind_param("i", $user['id']);
                     $update_stmt->execute();
                     
+                    // Log successful login
+                    $ip_address = $_SERVER['REMOTE_ADDR'] ?? 'Unknown';
+                    // Convert IPv6 localhost to IPv4 for consistency
+                    if ($ip_address === '::1') {
+                        $ip_address = '127.0.0.1';
+                    }
+                    $log_stmt = $conn->prepare("INSERT INTO login_logs (user_id, login_time, status, ip_address) VALUES (?, NOW(), 'success', ?)");
+                    $log_stmt->bind_param("is", $user['id'], $ip_address);
+                    $log_stmt->execute();
+                    $log_stmt->close();
+                    
                     // Redirect based on role
                     redirectBasedOnRole();
                 } else {
                     $error = "Your account has been deactivated. Please contact the administrator.";
                 }
             } else {
+                // Log failed login attempt
+                $ip_address = $_SERVER['REMOTE_ADDR'] ?? 'Unknown';
+                // Convert IPv6 localhost to IPv4 for consistency
+                if ($ip_address === '::1') {
+                    $ip_address = '127.0.0.1';
+                }
+                if ($result->num_rows === 1) {
+                    $log_stmt = $conn->prepare("INSERT INTO login_logs (user_id, login_time, status, ip_address) VALUES (?, NOW(), 'failed', ?)");
+                    $log_stmt->bind_param("is", $user['id'], $ip_address);
+                    $log_stmt->execute();
+                    $log_stmt->close();
+                }
                 $error = "Invalid username or password";
             }
         } else {
@@ -113,7 +136,7 @@ function redirectBasedOnRole() {
         </div>
         <div class="login-cont">
             <div class="logo text-center mb-4">
-                <img src="../assets/images/school_logo.jpg" alt="School Logo" class="img-fluid" style="max-height: 80px;">
+                <img src="../assets/images/school_logos.png" alt="School Logo" class="img-fluid" style="max-height: 80px;">
                 <h2 class="mt-3">Welcome Back</h2>
                 <p class="text-muted">Please login to continue</p>
             </div>
@@ -124,7 +147,7 @@ function redirectBasedOnRole() {
 
             <form method="POST" action="login.php">
                 <div class="mb-3">
-                    <input type="text" class="form-control" name="username" placeholder="Enter Username or Student ID" required 
+                    <input type="text" class="form-control" name="username" placeholder="Enter Username" required 
                         value="<?php echo isset($_POST['username']) ? htmlspecialchars($_POST['username']) : ''; ?>">
                 </div>
 
@@ -137,8 +160,7 @@ function redirectBasedOnRole() {
                 </div>
 
                 <div class="text-center">
-                    <a href="forgot_password.php" class="text-muteds">Forgot password?</a> |
-                    <a href="need_help.php" class="text-muteds">Need help?</a>
+                    <a href="forgot_password.php" class="text-muteds">Forgot password?</a>
                 </div>
             </form>
 

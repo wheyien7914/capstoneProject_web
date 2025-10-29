@@ -13,64 +13,265 @@ use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use PhpOffice\PhpSpreadsheet\Writer\Pdf\Mpdf;
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (isset($_FILES['student_file'])) {
-            $file = $_FILES['student_file']['tmp_name'];
+// ==========================
+// TEMPLATE DOWNLOAD HANDLER
+// ==========================
+if (isset($_GET['download_template'])) {
+    $spreadsheet = new Spreadsheet();
+    $sheet = $spreadsheet->getActiveSheet();
 
-            try {
-                $spreadsheet = \PhpOffice\PhpSpreadsheet\IOFactory::load($file);
-                $worksheet = $spreadsheet->getActiveSheet();
-                $rows = $worksheet->toArray();
+    // Header row with all possible fields
+    $headers = [
+        "A1" => "User Role (student/adviser/supervisor)",
+        "B1" => "Student ID (students only)",
+        "C1" => "First Name",
+        "D1" => "Middle Name",
+        "E1" => "Last Name",
+        "F1" => "Date of Birth (MM/DD/YYYY or YYYY-MM-DD)",
+        "G1" => "Email",
+        "H1" => "Contact Number",
+        "I1" => "Address",
+        "J1" => "Strand (students/advisers only)",
+        "K1" => "Company Name (supervisors only)",
+        "L1" => "Company Address (supervisors only)",
+        "M1" => "Company Capacity (supervisors only)"
+    ];
+
+    foreach ($headers as $cell => $header) {
+        $sheet->setCellValue($cell, $header);
+    }
+
+    // Auto-size columns
+    foreach (range('A', 'M') as $columnID) {
+        $sheet->getColumnDimension($columnID)->setAutoSize(true);
+    }
+
+    // Output as Excel
+    header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    header('Content-Disposition: attachment; filename="student_upload_template.xlsx"');
+    $writer = new Xlsx($spreadsheet);
+    $writer->save('php://output');
+    exit();
+}
+
+// ==========================
+// EXISTING POST HANDLER
+// ==========================
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Check for required PHP extensions only when uploading
+    if (!extension_loaded('zip')) {
+        $_SESSION['upload_result'] = [
+            'success' => 0,
+            'errors' => 1,
+            'messages' => [
+                'PHP Zip extension is not enabled. Please enable the zip extension in your XAMPP PHP configuration and restart Apache.',
+                'Instructions: XAMPP Control Panel → Apache Config → PHP (php.ini) → Find ";extension=zip" → Remove semicolon → Restart Apache'
+            ]
+        ];
+        header('Location: bulk_upload_students.php?result=error');
+        exit();
+    }
+    if (isset($_FILES['student_file'])) {
+        // Check file upload errors
+        if ($_FILES['student_file']['error'] !== UPLOAD_ERR_OK) {
+            $_SESSION['upload_result'] = [
+                'success' => 0,
+                'errors' => 1,
+                'messages' => ['File upload failed. Please try again.']
+            ];
+            header('Location: bulk_upload_students.php?result=error');
+            exit();
+        }
+
+        $file = $_FILES['student_file']['tmp_name'];
+        
+        // Validate file exists and is readable
+        if (!file_exists($file) || !is_readable($file)) {
+            $_SESSION['upload_result'] = [
+                'success' => 0,
+                'errors' => 1,
+                'messages' => ['Uploaded file is not accessible. Please try again.']
+            ];
+            header('Location: bulk_upload_students.php?result=error');
+            exit();
+        }
+
+        try {
+            // Check if it's a valid Excel/CSV file
+            $fileExtension = strtolower(pathinfo($_FILES['student_file']['name'], PATHINFO_EXTENSION));
+            if (!in_array($fileExtension, ['xlsx', 'xls', 'csv'])) {
+                throw new Exception('Invalid file format. Please upload .xlsx, .xls, or .csv files only.');
+            }
+
+            $spreadsheet = \PhpOffice\PhpSpreadsheet\IOFactory::load($file);
+            $worksheet = $spreadsheet->getActiveSheet();
+            $rows = $worksheet->toArray();
 
                 array_shift($rows); // remove header
 
                 $successCount = 0;
                 $errorCount = 0;
                 $errors = [];
+                $generatedAccounts = []; // Store generated accounts
 
                 $conn = getDBConnection();
 
                 $strandCache = [];
-                foreach ($rows as $row) {
-                    if (count($row) < 7 || empty($row[0]) || empty($row[1]) || empty($row[3]) || empty($row[4]) || empty($row[5]) || empty($row[6])) {
+                foreach ($rows as $rowIndex => $row) {
+                    // Basic validation - check if row has data
+                    if (empty($row) || count($row) < 7 || empty(trim($row[0] ?? ''))) {
+                        continue; // Skip empty rows
+                    }
+                    
+                    $user_role = strtolower(trim($row[0]));
+                    
+                    // Validate user role
+                    if (!in_array($user_role, ['student', 'adviser', 'supervisor'])) {
                         $errorCount++;
-                        $errors[] = "Missing required data in row: " . implode(', ', $row);
+                        $errors[] = "Invalid user role '{$user_role}' in row " . ($rowIndex + 2) . ". Must be: student, adviser, or supervisor";
+                        continue;
+                    }
+                    
+                    // Required fields for all roles (indices adjusted for new structure)
+                    $student_id = ($user_role === 'student' && !empty($row[1])) ? trim($row[1]) : null;
+                    $firstname = trim($row[2] ?? '');
+                    $middlename = trim($row[3] ?? '');
+                    $lastname = trim($row[4] ?? '');
+                    $date_of_birth_raw = trim($row[5] ?? '');
+                    $email = trim($row[6] ?? '');
+                    $contact_number = trim($row[7] ?? 'N/A');
+                    $address = trim($row[8] ?? 'N/A');
+                    
+                    // Conditional fields based on role
+                    $strand_name = null;
+                    $strand_id = null;
+                    $company_name = null;
+                    $company_address = null;
+                    $company_capacity = null;
+                    
+                    // Validate required fields
+                    if (empty($firstname) || empty($lastname) || empty($date_of_birth_raw) || empty($email)) {
+                        $errorCount++;
+                        $errors[] = "Missing required data (First Name, Last Name, Date of Birth, or Email) in row " . ($rowIndex + 2);
+                        continue;
+                    }
+                    
+                    // Process strand for students and advisers
+                    if ($user_role === 'student' || $user_role === 'adviser') {
+                        $strand_name = trim($row[9] ?? '');
+                        
+                        if (!empty($strand_name)) {
+                            if (isset($strandCache[$strand_name])) {
+                                $strand_id = $strandCache[$strand_name];
+                            } else {
+                                $strand_stmt = $conn->prepare("SELECT id FROM strands WHERE strand_name = ?");
+                                $strand_stmt->bind_param("s", $strand_name);
+                                $strand_stmt->execute();
+                                $strand_result = $strand_stmt->get_result();
+
+                                if ($strand_result->num_rows > 0) {
+                                    $strand_id = $strand_result->fetch_assoc()['id'];
+                                    $strandCache[$strand_name] = $strand_id;
+                                } else {
+                                    $errorCount++;
+                                    $errors[] = "Invalid strand '{$strand_name}' in row " . ($rowIndex + 2);
+                                    continue;
+                                }
+                                $strand_stmt->close();
+                            }
+                        }
+                    }
+                    
+                    // Process company info for supervisors
+                    if ($user_role === 'supervisor') {
+                        $company_name = trim($row[10] ?? '');
+                        $company_address = trim($row[11] ?? '');
+                        $company_capacity = !empty($row[12]) ? (int)$row[12] : null;
+                        
+                        if (empty($company_name)) {
+                            $errorCount++;
+                            $errors[] = "Missing company name for supervisor in row " . ($rowIndex + 2);
+                            continue;
+                        }
+                    }
+
+                    // Convert date format - accept both MM/DD/YYYY and YYYY-MM-DD
+                    $date_of_birth = $date_of_birth_raw;
+                    
+                    if (strpos($date_of_birth_raw, '/') !== false) {
+                        $date_parts = explode('/', $date_of_birth_raw);
+                        if (count($date_parts) === 3) {
+                            if (strlen($date_parts[2]) === 4) {
+                                $month = str_pad($date_parts[0], 2, '0', STR_PAD_LEFT);
+                                $day = str_pad($date_parts[1], 2, '0', STR_PAD_LEFT);
+                                $year = $date_parts[2];
+                                $date_of_birth = $year . '-' . $month . '-' . $day;
+                            }
+                        }
+                    }
+                    
+                    // Validate date format
+                    $date_obj = DateTime::createFromFormat('Y-m-d', $date_of_birth);
+                    if (!$date_obj) {
+                        $errorCount++;
+                        $errors[] = "Invalid date format '{$date_of_birth_raw}' in row " . ($rowIndex + 2) . ". Use MM/DD/YYYY or YYYY-MM-DD format.";
                         continue;
                     }
 
-                    $strand_name = trim($row[6]);
-                    if (isset($strandCache[$strand_name])) {
-                        $strand_id = $strandCache[$strand_name];
-                    } else {
-                        $strand_stmt = $conn->prepare("SELECT id FROM strands WHERE strand_name = ?");
-                        $strand_stmt->bind_param("s", $strand_name);
-                        $strand_stmt->execute();
-                        $strand_result = $strand_stmt->get_result();
-
-                        if ($strand_result->num_rows === 0) {
-                            $errorCount++;
-                            $errors[] = "Invalid strand '{$strand_name}' in row: " . implode(', ', $row);
-                            continue;
+                    // Check if user already exists (by email, username, or student_id)
+                    $duplicate_check = false;
+                    
+                    // Check by email (always unique)
+                    $dup_stmt = $conn->prepare("SELECT id FROM users WHERE email = ?");
+                    $dup_stmt->bind_param("s", $email);
+                    $dup_stmt->execute();
+                    if ($dup_stmt->get_result()->num_rows > 0) {
+                        $duplicate_check = true;
+                    }
+                    $dup_stmt->close();
+                    
+                    // Check by student_id if provided (for students)
+                    if (!$duplicate_check && $student_id !== null) {
+                        $dup_stmt = $conn->prepare("SELECT id FROM users WHERE student_id = ?");
+                        $dup_stmt->bind_param("i", $student_id);
+                        $dup_stmt->execute();
+                        if ($dup_stmt->get_result()->num_rows > 0) {
+                            $duplicate_check = true;
                         }
-
-                        $strand_id = $strand_result->fetch_assoc()['id'];
-                        $strandCache[$strand_name] = $strand_id; // cache it
+                        $dup_stmt->close();
+                    }
+                    
+                    // Skip this record if it already exists (no error, just skip silently)
+                    if ($duplicate_check) {
+                        continue; // Skip to next record
                     }
 
-                    $student_id = $row[0];
-                    $firstname = strtolower(trim($row[1]));
-                    $middlename = trim($row[2]);
-                    $lastname = strtolower(trim($row[3]));
-                    $date_of_birth = trim($row[4]);
-                    $email = trim($row[5]);
+                    // Generate username: firstname.lastname (NO random numbers)
+                    $username = strtolower($firstname) . '.' . strtolower($lastname);
+                    
+                    // Check if username already exists and make it unique if needed
+                    $check_username = $username;
+                    $username_counter = 1;
+                    $username_exists = true;
+                    
+                    while ($username_exists) {
+                        $check_stmt = $conn->prepare("SELECT id FROM users WHERE username = ?");
+                        $check_stmt->bind_param("s", $check_username);
+                        $check_stmt->execute();
+                        $check_result = $check_stmt->get_result();
+                        
+                        if ($check_result->num_rows === 0) {
+                            $username_exists = false;
+                            $username = $check_username;
+                        } else {
+                            $check_username = strtolower($firstname) . '.' . strtolower($lastname) . $username_counter;
+                            $username_counter++;
+                        }
+                        $check_stmt->close();
+                    }
 
-                    // Generate unique username
-                    $base_username = $firstname . '.' . $lastname;
-                    $random_suffix = rand(1000, 9999);
-                    $username = $base_username . $random_suffix;
-
-                    // Generate default password
-                    $raw_password = "#" . $base_username;
+                    // Generate password: firstname.lastname (same as username)
+                    $raw_password = strtolower($firstname) . '.' . strtolower($lastname);
                     $hashed_password = password_hash($raw_password, PASSWORD_DEFAULT);
 
                     // Calculate age
@@ -78,31 +279,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $today = new DateTime();
                     $age = $today->diff($dob)->y;
 
-                    // Default values
-                    $default_contact = 'N/A';
-                    $default_address = 'N/A';
-
+                    // Prepare INSERT statement based on role
                     $stmt = $conn->prepare("INSERT INTO users 
-                    (student_id, username, password, email, user_role, firstname, middlename, lastname, date_of_birth, age, contact_number, address, strand_id) 
-                    VALUES (?, ?, ?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?)");
+                    (student_id, username, password, email, user_role, firstname, middlename, lastname, date_of_birth, age, contact_number, address, strand_id, temp_password) 
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
                     if (!$stmt) {
                         $errorCount++;
-                        $errors[] = "Prepare failed: " . $conn->error;
+                        $errors[] = "Database prepare failed for row " . ($rowIndex + 2) . ": " . $conn->error;
                         continue;
                     }
 
-                    $stmt->bind_param("isssssssiisi", 
-                    $student_id, $username, $hashed_password, $email, 
-                    $firstname, $middlename, $lastname, $date_of_birth, $age, 
-                    $default_contact, $default_address, $strand_id);
+                    $stmt->bind_param("issssssssissis", 
+                        $student_id, $username, $hashed_password, $email, $user_role,
+                        $firstname, $middlename, $lastname, $date_of_birth, $age, 
+                        $contact_number, $address, $strand_id, $raw_password);
 
                     if ($stmt->execute()) {
+                        $user_id = $conn->insert_id;
+                        
+                        // Insert company data for supervisors
+                        if ($user_role === 'supervisor' && $company_name) {
+                            $companyStmt = $conn->prepare("INSERT INTO companies (company_name, company_address, capacity, supervisor_id) VALUES (?, ?, ?, ?)");
+                            if ($companyStmt) {
+                                $companyStmt->bind_param("ssii", $company_name, $company_address, $company_capacity, $user_id);
+                                $companyStmt->execute();
+                                $companyStmt->close();
+                            }
+                        }
+                        
                         $successCount++;
+                        
+                        // Store generated account info
+                        $accountInfo = [
+                            'user_role' => ucfirst($user_role),
+                            'username' => $username,
+                            'password' => $raw_password,
+                            'firstname' => $firstname,
+                            'lastname' => $lastname,
+                            'email' => $email
+                        ];
+                        
+                        // Add conditional fields to account info
+                        if ($user_role === 'student') {
+                            $accountInfo['student_id'] = $student_id;
+                            $accountInfo['strand'] = $strand_name ?? 'N/A';
+                        } elseif ($user_role === 'adviser') {
+                            $accountInfo['strand'] = $strand_name ?? 'N/A';
+                        } elseif ($user_role === 'supervisor') {
+                            $accountInfo['company'] = $company_name;
+                        }
+                        
+                        $generatedAccounts[] = $accountInfo;
                     } else {
                         $errorCount++;
-                        $errors[] = "Failed to insert student {$student_id}: " . $stmt->error;
+                        $errors[] = "Failed to insert {$user_role} (row " . ($rowIndex + 2) . "): " . $stmt->error;
                     }
+                    $stmt->close();
                 }
 
                 $_SESSION['upload_result'] = [
@@ -110,13 +343,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'errors' => $errorCount,
                     'messages' => $errors
                 ];
+                
+                // Store the generated accounts for PDF/download
+                if ($successCount > 0) {
+                    $_SESSION['generated_accounts'] = [
+                        'accounts' => $generatedAccounts,
+                        'timestamp' => date('Y-m-d H:i:s')
+                    ];
+                }
 
                 header("Location: bulk_upload_students.php?result=1");
                 exit();
 
             } catch (Exception $e) {
-                $_SESSION['upload_error'] = "Error processing file: " . $e->getMessage();
-                header("Location: bulk_upload_students.php?error=1");
+                // Handle all types of errors including ZipArchive issues
+                $error_message = $e->getMessage();
+                
+                // Provide specific help for common issues
+                if (strpos($error_message, 'ZipArchive') !== false) {
+                    $error_message = "PHP Zip extension is not available. Please enable the zip extension in php.ini and restart Apache.";
+                } elseif (strpos($error_message, 'File does not exist') !== false) {
+                    $error_message = "The uploaded file could not be found. Please try uploading again.";
+                } elseif (strpos($error_message, 'Invalid file format') !== false) {
+                    $error_message = $error_message; // Use our custom message
+                } else {
+                    $error_message = "Error processing file: " . $error_message;
+                }
+                
+                $_SESSION['upload_result'] = [
+                    'success' => 0,
+                    'errors' => 1,
+                    'messages' => [$error_message]
+                ];
+                header("Location: bulk_upload_students.php?result=error");
                 exit();
             }
                 
@@ -233,7 +492,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Bulk Upload Students</title>
+    <title>Bulk Upload Users</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css">
     <style>
@@ -250,49 +509,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </style>
 </head>
 <body>
-
-    <div class="container-fluid flex-grow-1">
-        <div class="row">
-            <!-- Sidebar Navigation -->
-            <?php include __DIR__ . '/../../includes/navbar.php'; ?>
-
-            <!-- Main Content -->
-            <main class="col-md-9 ms-sm-auto col-lg-10 px-md-4 py-4">
-                <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
-                    <h1 class="h2">Bulk Upload Students</h1>
-                </div>
+    <?php include __DIR__ . '/../../includes/header.php'; ?>
+    <?php include __DIR__ . '/../../includes/navbar.php'; ?>
+    <link rel="stylesheet" href="/capstoneProject/assets/css/dashboard-layout.css">
+    <div class="main-content" id="mainContent">
+        <!-- Main Content -->
+        <main>
+            <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3 border-bottom">
+                <h1 class="h2">Bulk Upload Users (Students, Advisers, Supervisors)</h1>
+            </div>
 
                 <!-- Display upload results -->
                 <?php if (isset($_GET['result'])): ?>
-                    <div class="alert alert-<?= $_SESSION['upload_result']['errors'] > 0 ? 'warning' : 'success' ?>">
-                        <h5><i class="bi bi-upload"></i> Upload Results</h5>
-                        <p>Successful uploads: <strong><?= $_SESSION['upload_result']['success'] ?></strong></p>
-                        <p>Errors: <strong><?= $_SESSION['upload_result']['errors'] ?></strong></p>
+                    <div class="alert alert-<?= $_SESSION['upload_result']['success'] > 0 ? 'success' : 'info' ?>">
+                        <h5><i class="bi bi-<?= $_SESSION['upload_result']['success'] > 0 ? 'check-circle' : 'info-circle' ?>"></i> Upload Results</h5>
+                        
+                        <?php if ($_SESSION['upload_result']['success'] > 0): ?>
+                            <p class="mb-1"><i class="bi bi-check-circle-fill text-success"></i> <strong><?= $_SESSION['upload_result']['success'] ?></strong> new user(s) successfully added to the system!</p>
+                        <?php else: ?>
+                            <p class="mb-1"><i class="bi bi-info-circle-fill"></i> No new users were added from this file.</p>
+                        <?php endif; ?>
                         
                         <?php if ($_SESSION['upload_result']['errors'] > 0): ?>
-                            <button class="btn btn-sm btn-outline-danger" type="button" data-bs-toggle="collapse" data-bs-target="#errorDetails">
-                                <i class="bi bi-exclamation-triangle"></i> Show Error Details
+                            <p class="mb-1 text-warning"><i class="bi bi-exclamation-triangle"></i> <strong><?= $_SESSION['upload_result']['errors'] ?></strong> row(s) had issues and were skipped.</p>
+                            <button class="btn btn-sm btn-outline-warning" type="button" data-bs-toggle="collapse" data-bs-target="#errorDetails">
+                                <i class="bi bi-list-ul"></i> View Details
                             </button>
                             <div class="collapse mt-2 error-details" id="errorDetails">
                                 <?php foreach ($_SESSION['upload_result']['messages'] as $error): ?>
-                                    <div class="text-danger"><?= htmlspecialchars($error) ?></div>
+                                    <div class="text-muted small"><i class="bi bi-dash"></i> <?= htmlspecialchars($error) ?></div>
                                 <?php endforeach; ?>
                             </div>
                         <?php endif; ?>
                         
-                        <?php if ($_SESSION['upload_result']['success'] > 0): ?>
-                            <div class="mt-3">
-                                <form method="post" class="d-inline">
-                                    <button type="submit" name="download_accounts" class="btn btn-primary">
-                                        <i class="bi bi-download"></i> Download Account Details (PDF)
-                                    </button>
-                                </form>
-                                
-                                <form method="post" class="d-inline ms-2">
-                                    <button type="submit" name="send_emails" class="btn btn-success">
-                                        <i class="bi bi-envelope"></i> Send Emails to Students
-                                    </button>
-                                </form>
+                        <?php if ($_SESSION['upload_result']['success'] == 0 && $_SESSION['upload_result']['errors'] == 0): ?>
+                            <div class="alert alert-info mt-3 mb-0">
+                                <i class="bi bi-info-circle"></i> <strong>Tip:</strong> All users in this file already exist in the system. Try uploading a file with new users.
                             </div>
                         <?php endif; ?>
                     </div>
@@ -331,85 +583,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <!-- Upload Form -->
                 <div class="card shadow-sm mb-4">
                     <div class="card-header bg-primary text-white">
-                        <i class="bi bi-upload"></i> Upload Student Data
+                        <i class="bi bi-upload"></i> Upload User Data (Students, Advisers, Supervisors)
                     </div>
                     <div class="card-body">
                         <form method="post" enctype="multipart/form-data" onsubmit="return validateFile()">
                             <div class="mb-3">
-                                <label class="form-label">Excel File</label>
+                                <label class="form-label">Excel File (Students, Advisers, Supervisors)</label>
                                 <input type="file" class="form-control" name="student_file" id="student_file" accept=".xlsx,.xls,.csv" required>
                                 <small class="text-muted">
-                                    Required columns: Student ID, First Name, Middle Name, Last Name, Date of Birth, Email, Strand
+                                    Upload students, advisers, or supervisors in one file.<br>
+                                    Required columns: User Role, First Name, Last Name, Date of Birth, Email (see template for all fields)<br>
+                                    <strong>Note:</strong> Username and password will be automatically generated as "firstname.lastname"
                                 </small>
                             </div>
                             
                             <button type="submit" class="btn btn-primary">
-                                <i class="bi bi-upload"></i> Upload Students
+                                <i class="bi bi-upload"></i> Upload Users
                             </button>
-                            <a href="/capstoneProject/assets/sample_students.xlsx" class="btn btn-outline-secondary ms-2">
-                                <i class="bi bi-download"></i> Download Sample
-                            </a>
+                                <a href="bulk_upload_students.php?download_template=1" class="btn btn-outline-secondary ms-2">
+                                    <i class="bi bi-download"></i> Download Template
+                                </a>
                         </form>
                     </div>
                 </div>
-                
-                <!-- Generated Accounts Table (visible after upload) -->
-                <?php if (!empty($_SESSION['generated_accounts'])): ?>
-                <div class="card shadow-sm">
-                    <div class="card-header bg-info text-white">
-                        <i class="bi bi-people-fill"></i> Generated Student Accounts
-                    </div>
-                    <div class="card-body">
-                        <div class="table-responsive">
-                            <table class="table table-striped table-hover account-table">
-                                <thead>
-                                    <tr>
-                                        <th>Student ID</th>
-                                        <th>Name</th>
-                                        <th>Username</th>
-                                        <th>Password</th>
-                                        <th>Strand</th>
-                                        <th>Email</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <?php foreach ($_SESSION['generated_accounts']['accounts'] as $account): ?>
-                                    <tr>
-                                        <td><?= htmlspecialchars($account['student_id']) ?></td>
-                                        <td><?= htmlspecialchars($account['lastname']) ?>, <?= htmlspecialchars($account['firstname']) ?></td>
-                                        <td><?= htmlspecialchars($account['username']) ?></td>
-                                        <td><?= htmlspecialchars($account['password']) ?></td>
-                                        <td><?= htmlspecialchars($account['strand']) ?></td>
-                                        <td><?= htmlspecialchars($account['email']) ?></td>
-                                    </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
-                        
-                        <div class="mt-3">
-                            <form method="post" class="d-inline">
-                                <button type="submit" name="download_accounts" class="btn btn-primary">
-                                    <i class="bi bi-download"></i> Download as PDF
-                                </button>
-                            </form>
-                            
-                            <form method="post" class="d-inline ms-2">
-                                <button type="submit" name="send_emails" class="btn btn-success">
-                                    <i class="bi bi-envelope"></i> Send Emails to All Students
-                                </button>
-                            </form>
-                            
-                            <div class="alert alert-warning mt-3">
-                                <i class="bi bi-exclamation-triangle"></i> <strong>Important:</strong> 
-                                Please instruct students to change their password and update their profile information after first login.
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                <?php endif; ?>
-            </main>
-        </div>
+        </main>
     </div>
 
     <?php include __DIR__ . '/../../includes/footer.php'; ?>

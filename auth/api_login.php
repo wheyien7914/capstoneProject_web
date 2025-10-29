@@ -1,54 +1,147 @@
 <?php
-// api_login.php
-header("Content-Type: application/json");
-require_once '../includes/db.php';
+error_reporting(E_ALL);
+ini_set('display_errors', 1);
 
-$conn = getDBConnection();
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: POST');
+header('Access-Control-Allow-Headers: Content-Type');
+header('Content-Type: application/json');
 
-$data = json_decode(file_get_contents("php://input"), true);
-$username = $data['username'] ?? '';
-$password = $data['password'] ?? '';
-
-if (empty($username) || empty($password)) {
-    echo json_encode(["status" => "error", "message" => "Please enter both username and password"]);
+// If it's a preflight OPTIONS request, send OK response
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
     exit();
 }
 
-$stmt = $conn->prepare("SELECT id, username, password, user_role, firstname, middlename, lastname, profile_picture, is_active 
-                        FROM users WHERE username = ?");
-$stmt->bind_param("s", $username);
-$stmt->execute();
-$result = $stmt->get_result();
+// Check if the request method is POST
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    echo json_encode(['status' => 'error', 'message' => 'Only POST method is allowed']);
+    exit();
+}
 
-if ($result->num_rows === 1) {
+// Include database connection
+require_once('../includes/db.php');
+
+try {
+    // Get the JSON POST data
+    $jsonData = file_get_contents('php://input');
+    $data = json_decode($jsonData);
+
+    // Validate required fields
+    if (!isset($data->username) || !isset($data->password)) {
+        echo json_encode(['status' => 'error', 'message' => 'Missing required fields']);
+        exit();
+    }
+
+    // Get database connection
+    $conn = getDBConnection();
+
+    // Prepare SQL statement to check user credentials
+    $stmt = $conn->prepare("
+        SELECT id, student_id, username, password, email, user_role, 
+               firstname, middlename, lastname, strand_id, is_active
+        FROM users 
+        WHERE username = ? AND is_active = 1
+    ");
+    
+    $stmt->bind_param("s", $data->username);
+    $stmt->execute();
+    $result = $stmt->get_result();
     $user = $result->fetch_assoc();
 
-    if (password_verify($password, $user['password'])) {
-        if ($user['is_active']) {
-            // Update last login
-            $update_stmt = $conn->prepare("UPDATE users SET last_login = NOW() WHERE id = ?");
-            $update_stmt->bind_param("i", $user['id']);
-            $update_stmt->execute();
+    // Verify user exists and password is correct
+    if ($user && password_verify($data->password, $user['password'])) {
+        // Update last login time
+        $updateStmt = $conn->prepare("
+            UPDATE users 
+            SET last_login = CURRENT_TIMESTAMP 
+            WHERE id = ?
+        ");
+        $updateStmt->bind_param("i", $user['id']);
+        $updateStmt->execute();
 
-            echo json_encode([
-                "status" => "success",
-                "message" => "Login successful",
-                "user" => [
-                    "id" => $user['id'],
-                    "username" => $user['username'],
-                    "role" => $user['user_role'],
-                    "firstname" => $user['firstname'],
-                    "middlename" => $user['middlename'],
-                    "lastname" => $user['lastname'],
-                    "profile_picture" => $user['profile_picture']
-                ]
-            ]);
-        } else {
-            echo json_encode(["status" => "error", "message" => "Your account is deactivated"]);
+        // Get strand name if user has strand_id
+        $strandName = null;
+        if ($user['strand_id']) {
+            $strandStmt = $conn->prepare("SELECT strand_name FROM strands WHERE id = ?");
+            $strandStmt->bind_param("i", $user['strand_id']);
+            $strandStmt->execute();
+            $strandResult = $strandStmt->get_result();
+            $strand = $strandResult->fetch_assoc();
+            $strandName = $strand ? $strand['strand_name'] : null;
+            $strandStmt->close();
         }
+
+        // Remove sensitive data before sending response
+        unset($user['password']);
+        $user['strand_name'] = $strandName;
+
+        // Try to log successful login attempt, but don't fail if table doesn't exist
+        try {
+            $ip_address = $_SERVER['REMOTE_ADDR'] ?? 'Unknown';
+            // Convert IPv6 localhost to IPv4 for consistency
+            if ($ip_address === '::1') {
+                $ip_address = '127.0.0.1';
+            }
+            $logStmt = $conn->prepare("
+                INSERT INTO login_logs (user_id, login_time, status, ip_address)
+                VALUES (?, CURRENT_TIMESTAMP, 'success', ?)
+            ");
+            $logStmt->bind_param("is", $user['id'], $ip_address);
+            $logStmt->execute();
+            $logStmt->close();
+        } catch (Exception $e) {
+            // Silently continue if logging fails - it's not critical for login
+            error_log("Failed to log successful login: " . $e->getMessage());
+        }
+
+        echo json_encode([
+            'status' => 'success',
+            'message' => 'Login successful',
+            'user' => $user
+        ]);
     } else {
-        echo json_encode(["status" => "error", "message" => "Invalid username or password"]);
+        // Try to log failed login attempt if user exists
+        if ($user) {
+            try {
+                $ip_address = $_SERVER['REMOTE_ADDR'] ?? 'Unknown';
+                // Convert IPv6 localhost to IPv4 for consistency
+                if ($ip_address === '::1') {
+                    $ip_address = '127.0.0.1';
+                }
+                $logStmt = $conn->prepare("
+                    INSERT INTO login_logs (user_id, login_time, status, ip_address)
+                    VALUES (?, CURRENT_TIMESTAMP, 'failed', ?)
+                ");
+                $logStmt->bind_param("is", $user['id'], $ip_address);
+                $logStmt->execute();
+                $logStmt->close();
+            } catch (Exception $e) {
+                // Silently continue if logging fails - it's not critical for login
+                error_log("Failed to log failed login: " . $e->getMessage());
+            }
+        }
+
+        echo json_encode([
+            'status' => 'error',
+            'message' => 'Invalid credentials or inactive account'
+        ]);
     }
-} else {
-    echo json_encode(["status" => "error", "message" => "Invalid username or password"]);
+
+    // Close statements and connection
+    $stmt->close();
+    if (isset($updateStmt)) $updateStmt->close();
+    $conn->close();
+
+} catch (Exception $e) {
+    error_log("Login Error: " . $e->getMessage());
+    echo json_encode([
+        'status' => 'error',
+        'message' => $e->getMessage(),
+        'debug' => [
+            'file' => $e->getFile(),
+            'line' => $e->getLine()
+        ]
+    ]);
 }
+?>

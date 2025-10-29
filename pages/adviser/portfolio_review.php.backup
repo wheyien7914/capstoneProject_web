@@ -1,0 +1,946 @@
+<?php
+require_once '../../includes/db.php';
+require_once '../../includes/auth_functions.php';
+$conn = getDBConnection();
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+requireAdviser();
+
+$adviser_id = $_SESSION['user_id'];
+
+// Get adviser information first
+$adviser_info = $conn->query("SELECT * FROM users WHERE id = $adviser_id")->fetch_assoc();
+$adviser_strand_id = $adviser_info['strand_id'] ?? null;
+
+// Handle filters
+$student_filter = isset($_GET['student']) ? $_GET['student'] : '';
+$section_filter = isset($_GET['section']) ? $_GET['section'] : '';
+$status_filter = isset($_GET['status']) ? $_GET['status'] : '';
+
+// Get students for portfolio review - simplified without portfolio table
+$sql = "SELECT u.*, s.strand_name,
+    (SELECT COUNT(*) FROM immersion_portfolio ip WHERE ip.student_id = u.id) AS portfolio_sections,
+    (SELECT SUM(CASE WHEN ip.status='approved' THEN 1 ELSE 0 END) FROM immersion_portfolio ip WHERE ip.student_id = u.id) AS approved_sections
+    FROM users u
+    LEFT JOIN strands s ON u.strand_id = s.id
+    WHERE u.user_role = 'student' AND u.strand_id = ?";
+
+$params = [$adviser_strand_id];
+$types = 'i';
+
+if ($student_filter) {
+    $sql .= " AND (u.firstname LIKE ? OR u.lastname LIKE ? OR u.student_id LIKE ?)";
+    $search_param = "%$student_filter%";
+    $params[] = $search_param;
+    $params[] = $search_param;
+    $params[] = $search_param;
+    $types .= 'sss';
+}
+
+if ($status_filter) {
+    if ($status_filter === 'active') {
+        $sql .= " AND u.is_active = 1";
+    } elseif ($status_filter === 'inactive') {
+        $sql .= " AND u.is_active = 0";
+    }
+}
+
+$sql .= " ORDER BY u.lastname, u.firstname";
+
+$stmt = $conn->prepare($sql);
+$stmt->bind_param($types, ...$params);
+$stmt->execute();
+$students = $stmt->get_result();
+
+// Handle portfolio review submission
+if ($_POST && isset($_POST['action']) && $_POST['action'] === 'review_portfolio') {
+    $student_id = intval($_POST['student_id']);
+    $review_notes = $_POST['review_notes'];
+    $review_status = $_POST['review_status'];
+    $recommendations = $_POST['recommendations'];
+    
+    // For now, just show success message since portfolio table structure needs to be verified
+    // Update all portfolio rows status & add a generic adviser note (simplified implementation)
+    if ($student_id) {
+        $stmtP = $conn->prepare("UPDATE immersion_portfolio SET status = ?, adviser_notes = ? WHERE student_id = ?");
+        $stmtP->bind_param('ssi', $review_status, $review_notes, $student_id);
+        if ($stmtP->execute()) {
+            $success_message = "Portfolio review submitted successfully!";
+        } else {
+            $error_message = "Failed to update portfolio.";
+        }
+    }
+}
+?>
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Portfolio Review | School Portal</title>
+    <link href="/capstoneProject/assets/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css">
+    <style>
+        .portfolio-card {
+            transition: transform 0.2s;
+        }
+        .portfolio-card:hover {
+            transform: translateY(-2px);
+        }
+        .section-badge {
+            font-size: 0.75rem;
+        }
+        .progress-section {
+            height: 8px;
+            border-radius: 4px;
+        }
+        
+        /* Portfolio Template Styling */
+        .portfolio-template {
+            font-family: 'Times New Roman', serif;
+            line-height: 1.6;
+            color: #333;
+        }
+        
+        .portfolio-section {
+            margin-bottom: 40px;
+            page-break-inside: avoid;
+        }
+        
+        .section-title {
+            font-size: 18px;
+            font-weight: bold;
+            text-align: center;
+            margin-bottom: 30px;
+            text-transform: uppercase;
+            border-bottom: 2px solid #333;
+            padding-bottom: 10px;
+        }
+        
+        .section-description {
+            font-style: italic;
+            margin-bottom: 20px;
+            text-align: justify;
+        }
+        
+        .student-info-header {
+            display: flex;
+            align-items: flex-start;
+            margin-bottom: 30px;
+        }
+        
+        .student-info-form {
+            margin-bottom: 30px;
+            flex-grow: 1;
+        }
+        
+        .student-photo-section {
+            margin-left: 30px;
+            flex-shrink: 0;
+        }
+        
+        .student-photo-frame {
+            width: 120px;
+            height: 150px;
+            border: 2px solid #333;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background-color: #f9f9f9;
+        }
+        
+        .student-photo-2x2 {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        
+        .student-photo-placeholder {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: #666;
+            font-size: 14px;
+        }
+        
+        .student-photo-placeholder i {
+            font-size: 40px;
+            margin-bottom: 5px;
+        }
+        
+        .form-line {
+            margin-bottom: 15px;
+            display: flex;
+            align-items: baseline;
+            flex-wrap: wrap;
+        }
+        
+        .field-label {
+            font-weight: bold;
+            margin-right: 10px;
+            min-width: 200px;
+        }
+        
+        .field-underline {
+            border-bottom: 1px solid #333;
+            flex: 1;
+            min-height: 20px;
+            padding: 2px 5px;
+            margin-right: 20px;
+        }
+        
+        .text-area-section {
+            margin-bottom: 25px;
+        }
+        
+        .question {
+            font-weight: bold;
+            margin-bottom: 10px;
+        }
+        
+        .answer-area {
+            border: 1px solid #ccc;
+            min-height: 80px;
+            padding: 10px;
+            background-color: #f9f9f9;
+            border-radius: 4px;
+            white-space: pre-wrap;
+        }
+        
+        .activity-section {
+            margin-bottom: 30px;
+            border: 1px solid #ddd;
+            padding: 20px;
+            border-radius: 8px;
+        }
+        
+        .activity-title {
+            font-size: 16px;
+            font-weight: bold;
+            margin-bottom: 10px;
+            color: #2c5aa0;
+        }
+        
+        .activity-description {
+            font-style: italic;
+            margin-bottom: 15px;
+            color: #666;
+        }
+        
+        .dos-donts-table .table {
+            margin-top: 15px;
+        }
+        
+        .dos-donts-table th {
+            background-color: #f8f9fa;
+            font-weight: bold;
+            text-align: center;
+        }
+        
+        .attachments-area {
+            border: 1px dashed #ccc;
+            padding: 20px;
+            min-height: 100px;
+            background-color: #fafafa;
+            border-radius: 4px;
+        }
+        
+        .attachment-item {
+            padding: 5px 10px;
+            margin: 5px 0;
+            background-color: #e9ecef;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        
+        .portfolio-image {
+            max-width: 200px;
+            max-height: 200px;
+            border: 1px solid #ccc;
+            margin: 5px;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+        
+        .portfolio-image:hover {
+            transform: scale(1.05);
+        }
+        
+        .no-image, .no-images {
+            color: #666;
+            font-style: italic;
+            text-align: center;
+            padding: 20px;
+        }
+        
+        .attachments-section h6 {
+            font-weight: bold;
+            margin-bottom: 10px;
+            color: #2c5aa0;
+        }
+        
+        .signatures {
+            margin-top: 30px;
+        }
+        
+        .signature-line {
+            border-bottom: 1px solid #333;
+            width: 200px;
+            height: 20px;
+            margin-bottom: 5px;
+        }
+        
+        .table-bordered {
+            border: 2px solid #333;
+        }
+        
+        .table-bordered th,
+        .table-bordered td {
+            border: 1px solid #333;
+            padding: 8px;
+            vertical-align: top;
+        }
+        
+        .table-bordered th {
+            background-color: #f8f9fa;
+            font-weight: bold;
+            text-align: center;
+        }
+        
+        .ml-3 {
+            margin-left: 20px;
+        }
+    </style>
+    </style>
+</head>
+<body>
+    <?php include __DIR__ . '/../../includes/header.php'; ?>
+    <?php include __DIR__ . '/../../includes/navbar.php'; ?>
+    <link rel="stylesheet" href="/capstoneProject/assets/css/dashboard-layout.css">
+    <div class="main-content" id="mainContent">
+        <main>
+            <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-3 pb-2 mb-3">
+                    <h1 class="h2 mb-0">Portfolio Review</h1>
+                </div>
+
+                <?php if (!$adviser_strand_id): ?>
+                <div class="alert alert-warning alert-dismissible fade show" role="alert">
+                    <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                    <strong>No Strand Assigned!</strong> You don't have a strand assigned yet.
+                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                </div>
+                <?php endif; ?>
+
+                <!-- Alerts -->
+                <?php if (isset($success_message)): ?>
+                <div class="alert alert-success alert-dismissible fade show" role="alert">
+                    <i class="bi bi-check-circle-fill me-2"></i>
+                    <?= htmlspecialchars($success_message) ?>
+                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                </div>
+                <?php endif; ?>
+
+                <!-- Filters -->
+                <div class="card mb-4">
+                    <div class="card-header">
+                        <h5 class="mb-0"><i class="bi bi-funnel"></i> Filter Portfolios</h5>
+                    </div>
+                    <div class="card-body">
+                        <form method="get" class="row g-3">
+                            <div class="col-md-4">
+                                <label class="form-label">Search Student</label>
+                                <input type="text" name="student" class="form-control" placeholder="Search by name or ID" value="<?= htmlspecialchars($student_filter) ?>">
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label">Student Status</label>
+                                <select name="status" class="form-select">
+                                    <option value="">All Students</option>
+                                    <option value="active" <?= $status_filter === 'active' ? 'selected' : '' ?>>Active</option>
+                                    <option value="inactive" <?= $status_filter === 'inactive' ? 'selected' : '' ?>>Inactive</option>
+                                </select>
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label">&nbsp;</label>
+                                <div class="d-flex gap-2">
+                                    <button type="submit" class="btn btn-primary">
+                                        <i class="bi bi-search"></i> Filter
+                                    </button>
+                                    <a href="portfolio_review.php" class="btn btn-outline-secondary">
+                                        <i class="bi bi-arrow-repeat"></i> Reset
+                                    </a>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- Portfolio Cards -->
+                <div class="row">
+                    <?php if ($students->num_rows > 0): ?>
+                        <?php while ($student = $students->fetch_assoc()): 
+                            $total_sections = (int)($student['portfolio_sections'] ?? 0);
+                            $approved = (int)($student['approved_sections'] ?? 0);
+                            $percent = $total_sections ? round(($approved/$total_sections)*100,1) : 0;
+                        ?>
+                            <div class="col-md-6 col-lg-4 mb-4">
+                                <div class="card portfolio-card">
+                                    <div class="card-body">
+                                        <div class="d-flex justify-content-between align-items-start mb-3">
+                                            <div>
+                                                <h5 class="card-title mb-1"><?= htmlspecialchars($student['firstname'] . ' ' . $student['lastname']) ?></h5>
+                                                <p class="text-muted mb-1">ID: <?= htmlspecialchars($student['student_id']) ?></p>
+                                                <small class="text-muted">Approved: <?= $approved ?>/<?= $total_sections ?></small>
+                                            </div>
+                                            <span class="badge bg-primary"><?= $percent ?>%</span>
+                                        </div>
+                                        
+                                        <div class="mb-3">
+                                            <div class="d-flex justify-content-between mb-1">
+                                                <small class="text-muted">Completion</small>
+                                                <small class="text-muted"><?= $percent ?>%</small>
+                                            </div>
+                                            <div class="progress progress-section">
+                                                <div class="progress-bar bg-info" style="width: <?= $percent ?>%"></div>
+                                            </div>
+                                        </div>
+                                        
+                                        <div class="d-flex gap-2">
+                                            <button class="btn btn-sm btn-primary flex-fill" onclick="reviewPortfolio(<?= $student['id'] ?>, '<?= htmlspecialchars($student['firstname'] . ' ' . $student['lastname']) ?>')">
+                                                <i class="bi bi-eye"></i> Review
+                                            </button>
+                                            <button class="btn btn-sm btn-outline-info" onclick="viewPortfolio(<?= $student['id'] ?>,'<?= htmlspecialchars($student['firstname'].' '.$student['lastname']) ?>')">
+                                                <i class="bi bi-folder"></i> View
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        <?php endwhile; ?>
+                    <?php else: ?>
+                        <div class="col-12">
+                            <div class="text-center py-5">
+                                <i class="bi bi-inbox fs-1 text-muted d-block mb-3"></i>
+                                <h5 class="text-muted">No portfolios found</h5>
+                                <p class="text-muted">Try adjusting your search filters.</p>
+                            </div>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </main>
+        </div>
+    </div>
+
+    <!-- Portfolio Review Modal -->
+    <div class="modal fade" id="reviewModal" tabindex="-1">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">Portfolio Review</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <form method="post">
+                    <div class="modal-body">
+                        <input type="hidden" name="action" value="review_portfolio">
+                        <input type="hidden" name="student_id" id="review_student_id">
+                        
+                        <div class="mb-3">
+                            <label class="form-label">Student</label>
+                            <input type="text" class="form-control" id="review_student_name" readonly>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label class="form-label">Review Status</label>
+                            <select name="review_status" class="form-select" required>
+                                <option value="">Select Status</option>
+                                <option value="approved">Approved</option>
+                                <option value="needs_revision">Needs Revision</option>
+                                <option value="pending">Pending</option>
+                            </select>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label class="form-label">Review Notes</label>
+                            <textarea name="review_notes" class="form-control" rows="4" placeholder="Detailed review of the portfolio..." required></textarea>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label class="form-label">Recommendations</label>
+                            <textarea name="recommendations" class="form-control" rows="3" placeholder="Recommendations for improvement..." required></textarea>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-primary">Submit Review</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <?php include '../../includes/footer.php'; ?>
+    <script src="/capstoneProject/assets/js/bootstrap.bundle.min.js"></script>
+    <!-- Portfolio Viewer Modal -->
+    <div class="modal fade" id="portfolioModal" tabindex="-1">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="portfolioModalLabel">Student Portfolio</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div id="portfolioContent" class="small text-wrap"></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function reviewPortfolio(studentId, studentName) {
+            document.getElementById('review_student_id').value = studentId;
+            document.getElementById('review_student_name').value = studentName;
+            new bootstrap.Modal(document.getElementById('reviewModal')).show();
+        }
+
+        async function viewPortfolio(studentId, studentName) {
+            const modal = new bootstrap.Modal(document.getElementById('portfolioModal'));
+            const container = document.getElementById('portfolioContent');
+            container.innerHTML = '<div class="text-center py-5"><div class="spinner-border text-primary"></div><p class="mt-3">Loading portfolio...</p></div>';
+            document.getElementById('portfolioModalLabel').textContent = 'Student Portfolio - ' + studentName;
+            modal.show();
+            try {
+                const resp = await fetch('/capstoneProject/api/portfolio_view.php?student_id='+studentId);
+                const data = await resp.json();
+                if(!data.success){ container.innerHTML = '<div class="alert alert-danger">Failed to load portfolio.</div>'; return; }
+                const p = data.portfolio;
+                if(!p){ container.innerHTML = '<div class="alert alert-info">No portfolio data found for this student.</div>'; return; }
+                
+                // Fetch student user data for profile picture
+                const userResp = await fetch('/capstoneProject/api/get_student_info.php?student_id='+studentId);
+                const userData = await userResp.json();
+                const studentUser = userData.success ? userData.student : null;
+                
+                const esc = (s='') => String(s).replace(/[&<>]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+                
+                // Function to render base64 images properly
+                const renderImage = (base64Data, altText = 'Image', className = 'portfolio-image') => {
+                    if (!base64Data) return '<div class="no-image">No image available</div>';
+                    
+                    // Handle different base64 formats
+                    let imageData = base64Data;
+                    if (!imageData.startsWith('data:image/')) {
+                        imageData = 'data:image/jpeg;base64,' + imageData;
+                    }
+                    
+                    return `<img src="${imageData}" alt="${altText}" class="${className}" style="max-width: 200px; max-height: 200px; border: 1px solid #ccc; margin: 5px;">`;
+                };
+                
+                // Function to render array of base64 images
+                const renderImageArray = (imageArray, altText = 'Image') => {
+                    if (!imageArray || !Array.isArray(imageArray) || imageArray.length === 0) {
+                        return '<div class="no-images">No images available</div>';
+                    }
+                    
+                    return imageArray.map((img, index) => {
+                        if (typeof img === 'string') {
+                            return renderImage(img, `${altText} ${index + 1}`);
+                        } else if (img && img.base64) {
+                            return renderImage(img.base64, `${altText} ${index + 1}`);
+                        }
+                        return '';
+                    }).join('');
+                };
+                
+                let html = `
+                <div class="portfolio-template">
+                    <!-- STUDENT INFORMATION SHEET -->
+                    <div class="portfolio-section">
+                        <h3 class="section-title text-center fw-bold mb-4">STUDENT INFORMATION SHEET</h3>
+                        <div class="student-info-header d-flex justify-content-between align-items-start mb-4">
+                            <div class="student-info-form flex-grow-1">
+                                <div class="form-line">
+                                    <span class="field-label">Name:</span>
+                                    <span class="field-underline">${esc(p.name || '')}</span>
+                                </div>
+                                <div class="form-line">
+                                    <span class="field-label">Date of Birth:</span>
+                                    <span class="field-underline">${esc(p.date_of_birth || '')}</span>
+                                </div>
+                                <div class="form-line">
+                                    <span class="field-label">Parent's/Guardian's Name:</span>
+                                    <span class="field-underline">${esc(p.parents_guardian_name || '')}</span>
+                                </div>
+                            </div>
+                            <div class="student-photo-section">
+                                <div class="student-photo-frame">
+                                    ${(() => {
+                                        if (studentUser && studentUser.profile_picture && studentUser.profile_picture !== 'default.png') {
+                                            return `<img src="/capstoneProject/assets/uploads/profile/${studentUser.profile_picture}" 
+                                                         alt="Student Photo" class="student-photo-2x2" 
+                                                         onerror="this.style.display='none'; this.nextElementSibling.style.display='flex'">
+                                                    <div class="student-photo-placeholder" style="display: none;">
+                                                        <i class="bi bi-person-fill"></i>
+                                                        <small>2x2 Photo</small>
+                                                    </div>`;
+                                        } else {
+                                            return `<div class="student-photo-placeholder">
+                                                        <i class="bi bi-person-fill"></i>
+                                                        <small>2x2 Photo</small>
+                                                    </div>`;
+                                        }
+                                    })()}
+                                </div>
+                            </div>
+                        </div>
+                        <div class="student-info-form">
+                            <div class="form-line">
+                                <span class="field-label">Current Address:</span>
+                                <span class="field-underline">${esc(p.current_address || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">E-mail Address:</span>
+                                <span class="field-underline">${esc(p.email_address || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Active cellphone number:</span>
+                                <span class="field-underline">${esc(p.cellphone_number || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Religion:</span>
+                                <span class="field-underline">${esc(p.religion || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Health issues/allergies:</span>
+                                <span class="field-underline">${esc(p.health_issues_allergies || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Hobbies/ Past Time activities:</span>
+                                <span class="field-underline">${esc(p.hobbies_pastime || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Skills/ Talents:</span>
+                                <span class="field-underline">${esc(p.skills_talents || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Support group/ home companions:</span>
+                                <span class="field-underline">${esc(p.support_group_home_companions || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Favorites:</span>
+                                <span class="field-underline">${esc(p.favorites || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">One word or object that describes yourself:</span>
+                                <span class="field-underline">${esc(p.one_word_describes_self || '')}</span>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">How do you feel about the school?</p>
+                                <div class="answer-area">${esc(p.feel_about_school || '')}</div>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">What are your memorable subject/class? Why?</p>
+                                <div class="answer-area">${esc(p.memorable_subject_class || '')}</div>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">What are your plans after Senior High School?</p>
+                                <div class="answer-area">${esc(p.plans_after_shs || '')}</div>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">What is your career path?</p>
+                                <div class="answer-area">${esc(p.career_path || '')}</div>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">What is your philosophy in life?</p>
+                                <div class="answer-area">${esc(p.philosophy_life || '')}</div>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">What are your dreams and ambitions?</p>
+                                <div class="answer-area">${esc(p.dreams_ambitions || '')}</div>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">How do you plan to achieve your ambitions and goals in life?</p>
+                                <div class="answer-area">${esc(p.plan_achieve_goals || '')}</div>
+                            </div>
+                            <div class="text-area-section">
+                                <p class="question">What are your expectations and apprehensions for immersion?</p>
+                                <div class="answer-area">${esc(p.expectations_apprehensions_immersion || '')}</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- PRE-IMMERSION SECTION -->
+                    <div class="portfolio-section">
+                        <h3 class="section-title text-center fw-bold mb-4">PRE – IMMERSION</h3>
+                        
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 1. The Immersion</h5>
+                            <p class="activity-description">Immersion is on your way. Are you prepared to be immersed? Do you have potential, character, talents, and skills to take up the vigor of being an immersee? What should you possess to become a good immersee? How will you prepare for immersion?</p>
+                            <div class="answer-area">${esc(p.pre_activity_1_immersion || '')}</div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 2. Do's and Don'ts</h5>
+                            <p class="activity-description">List the Do's and Don'ts employed in the place of your immersion.</p>
+                            ${(() => {
+                                try {
+                                    const dosdonts = JSON.parse(p.pre_activity_2_dos_donts || '{}');
+                                    return `
+                                    <div class="dos-donts-table">
+                                        <table class="table table-bordered">
+                                            <thead>
+                                                <tr>
+                                                    <th width="50%">Do's</th>
+                                                    <th width="50%">Don'ts</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                ${Array.from({length: 10}, (_, i) => `
+                                                    <tr>
+                                                        <td>${i+1}) ${esc(dosdonts.dos?.[i] || '')}</td>
+                                                        <td>${i+1}) ${esc(dosdonts.donts?.[i] || '')}</td>
+                                                    </tr>
+                                                `).join('')}
+                                            </tbody>
+                                        </table>
+                                    </div>`;
+                                } catch {
+                                    return '<div class="answer-area">No data available</div>';
+                                }
+                            })()}
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 3. Conflict Resolution</h5>
+                            <p class="activity-description">Did you ever experience disagreement and conflict with classmate? How did you handle the situation? How would you rate your skills in handling differences of opinion? Please give an example that illustrates that skill.</p>
+                            <div class="answer-area">${esc(p.pre_activity_3_conflict_resolution || '')}</div>
+                        </div>
+                    </div>
+
+                    <!-- IMMERSION PROPER SECTION -->
+                    <div class="portfolio-section">
+                        <h3 class="section-title text-center fw-bold mb-4">IMMERSION PROPER</h3>
+                        
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 1. Report on Activities Performed</h5>
+                            <p class="activity-description">State the immersion activities that you have done and how you accomplished it.</p>
+                            ${(() => {
+                                try {
+                                    const activities = JSON.parse(p.proper_activity_1_activities_performed || '{"rows":[]}');
+                                    return `
+                                    <table class="table table-bordered">
+                                        <thead>
+                                            <tr>
+                                                <th>Date</th>
+                                                <th>Activities Done</th>
+                                                <th>Remarks</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            ${(activities.rows || []).map(row => `
+                                                <tr>
+                                                    <td>${esc(row.date || '')}</td>
+                                                    <td>${esc(row.activity || '')}</td>
+                                                    <td>${esc(row.remarks || '')}</td>
+                                                </tr>
+                                            `).join('')}
+                                        </tbody>
+                                    </table>
+                                    <div class="attachments-section mt-3">
+                                        <h6>Attached Documents/Pictures:</h6>
+                                        <div class="attachments-area">
+                                            ${(() => {
+                                                try {
+                                                    const attachments = JSON.parse(p.proper_activity_1_attachments || '[]');
+                                                    return renderImageArray(attachments, 'Activity Document');
+                                                } catch {
+                                                    return '<div class="no-images">No attachments</div>';
+                                                }
+                                            })()}
+                                        </div>
+                                    </div>`;
+                                } catch {
+                                    return '<div class="answer-area">No activities recorded</div>';
+                                }
+                            })()}
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 2. Daily Task Record/ Daily Journal</h5>
+                            <p class="activity-description">A daily task record is an immersion log that summarizes how an immersee spent his/her time on the immersion process.</p>
+                            <div class="form-line">
+                                <span class="field-label">Specialization:</span>
+                                <span class="field-underline">${esc(p.proper_activity_2_specialization || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Area (Home-based/School-based):</span>
+                                <span class="field-underline">${esc(p.proper_activity_2_area || '')}</span>
+                            </div>
+                            <div class="form-line">
+                                <span class="field-label">Date of Tracking Started:</span>
+                                <span class="field-underline">${esc(p.proper_activity_2_tracking_start || '')}</span>
+                                <span class="field-label ml-3">Date of Tracking Ended:</span>
+                                <span class="field-underline">${esc(p.proper_activity_2_tracking_end || '')}</span>
+                            </div>
+                            ${(() => {
+                                try {
+                                    const tasks = JSON.parse(p.proper_activity_2_daily_tasks || '{"rows":[]}');
+                                    return `
+                                    <table class="table table-bordered mt-3">
+                                        <thead>
+                                            <tr>
+                                                <th>Daily Task</th>
+                                                <th>Start</th>
+                                                <th>End</th>
+                                                <th>Comments</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            ${(tasks.rows || []).map(row => `
+                                                <tr>
+                                                    <td>${esc(row.task || '')}</td>
+                                                    <td>${esc(row.start || '')}</td>
+                                                    <td>${esc(row.end || '')}</td>
+                                                    <td>${esc(row.comments || '')}</td>
+                                                </tr>
+                                            `).join('')}
+                                        </tbody>
+                                    </table>
+                                    <div class="signatures mt-3">
+                                        <div class="d-flex justify-content-between">
+                                            <div>
+                                                <div class="signature-line"></div>
+                                                <p class="text-center">Name and Signature of Immersee</p>
+                                            </div>
+                                            <div>
+                                                <div class="signature-line"></div>
+                                                <p class="text-center">Name and Signature of Supervisor (Parent/Teacher)</p>
+                                            </div>
+                                        </div>
+                                    </div>`;
+                                } catch {
+                                    return '<div class="answer-area">No daily tasks recorded</div>';
+                                }
+                            })()}
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 3. Work Performance Artefacts</h5>
+                            <p class="activity-description">Attach photos, illustrations, and other evidences (e.g. certificates of awards received) of performed hands-on skills that include knowledge of work and quality of immersion done.</p>
+                            <div class="attachments-area">
+                                ${(() => {
+                                    try {
+                                        const artifacts = JSON.parse(p.proper_activity_3_work_artifacts || '[]');
+                                        return renderImageArray(artifacts, 'Work Performance Artifact');
+                                    } catch {
+                                        return '<div class="no-images">No artifacts attached</div>';
+                                    }
+                                })()}
+                            </div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 4. Personal Traits 1</h5>
+                            <p class="activity-description">Attach photo, illustrations, and other evidences (e.g. certificates of awards received) of good personality traits demonstrated during the immersion period which is based on pleasing appearance, courtesy, conduct, industriousness, and reliability.</p>
+                            <div class="attachments-area">
+                                ${(() => {
+                                    try {
+                                        const traits1 = JSON.parse(p.proper_activity_4_personal_traits_1 || '[]');
+                                        return renderImageArray(traits1, 'Personal Traits Evidence');
+                                    } catch {
+                                        return '<div class="no-images">No evidence attached</div>';
+                                    }
+                                })()}
+                            </div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 5. Personal Traits 2</h5>
+                            <p class="activity-description">Attach photo, illustrations, and other evidences (e.g. certificates of awards received) of good personality traits demonstrated during the immersion period which is based on sociability, drive and leadership, mental maturity, and stress tolerance.</p>
+                            <div class="attachments-area">
+                                ${(() => {
+                                    try {
+                                        const traits2 = JSON.parse(p.proper_activity_5_personal_traits_2 || '[]');
+                                        return renderImageArray(traits2, 'Personal Traits Evidence');
+                                    } catch {
+                                        return '<div class="no-images">No evidence attached</div>';
+                                    }
+                                })()}
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- POST IMMERSION SECTION -->
+                    <div class="portfolio-section">
+                        <h3 class="section-title text-center fw-bold mb-4">POST IMMERSION</h3>
+                        <p class="section-description">Dear students you are now on the final stretch of your immersion course. At this juncture you need to revisit the things that have been done in the past few days. What are the events that are memorable to you, what are the key learning's that you have achieved and lastly you need to evaluate if the experienced gave you more confidence to face what lies ahead.</p>
+                        
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 1. Immersion Collage</h5>
+                            <p class="activity-description">Make a collage of your immersion experience.</p>
+                            <div class="attachments-area">
+                                ${(() => {
+                                    try {
+                                        const collage = JSON.parse(p.post_activity_1_collage || '[]');
+                                        return renderImageArray(collage, 'Immersion Collage');
+                                    } catch {
+                                        return '<div class="no-images">No collage uploaded</div>';
+                                    }
+                                })()}
+                            </div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 2. Accomplishment Report</h5>
+                            <div class="answer-area">${esc(p.post_activity_2_accomplishment_report || '')}</div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 3. Immersion Highlights</h5>
+                            <div class="answer-area">${esc(p.post_activity_3_highlights || '')}</div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">Activity 4. Immersion Reflection</h5>
+                            <p class="question">How did the experience change me as a person, and how will it help me in the future?</p>
+                            <div class="answer-area">${esc(p.post_activity_4_reflection || '')}</div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">COMPLETION CERTIFICATE</h5>
+                            <div class="attachments-area">
+                                ${p.completion_certificate_path ? `<div class="attachment-item">${esc(p.completion_certificate_path)}</div>` : 'No completion certificate uploaded'}
+                            </div>
+                        </div>
+
+                        <div class="activity-section">
+                            <h5 class="activity-title">PHOTO COLLAGE OF SENIOR HIGH SCHOOL IMMERSION EXPERIENCE</h5>
+                            <div class="attachments-area">
+                                ${(() => {
+                                    try {
+                                        const photoCollage = JSON.parse(p.photo_collage || '[]');
+                                        return renderImageArray(photoCollage, 'Immersion Experience Photo');
+                                    } catch {
+                                        return '<div class="no-images">No photo collage uploaded</div>';
+                                    }
+                                })()}
+                            </div>
+                        </div>
+                    </div>
+                </div>`;
+                
+                container.innerHTML = html;
+            } catch(e){
+                container.innerHTML = '<div class="alert alert-danger">Error loading portfolio: ' + e.message + '</div>';
+            }
+        }
+    </script>
+</body>
+</html>
